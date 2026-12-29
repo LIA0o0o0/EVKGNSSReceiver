@@ -22,7 +22,8 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 internal class LocalMeasurementPanel(
-    private val activity: AppCompatActivity,
+    context: Context,
+    private val preferences: android.content.SharedPreferences,
     private val mqtt: MqttPublisher,
     private val cellular: CellularSignalMonitor,
     initiallyUsingPhoneGps: Boolean,
@@ -35,21 +36,124 @@ internal class LocalMeasurementPanel(
         LIVE_AND_LOCAL(R.id.measurementLiveAndLocal)
     }
 
-    private val preferences = activity.getPreferences(Context.MODE_PRIVATE)
-    private val store = LocalMeasurementStore(activity)
+    private val store = LocalMeasurementStore(context)
     private val io = ScheduledThreadPoolExecutor(1).apply {
         removeOnCancelPolicy = true
         setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
     }
     private val handler = Handler(Looper.getMainLooper())
-    private val modePicker = activity.findViewById<RadioGroup>(R.id.measurementMode)
-    private val includeGps = activity.findViewById<MaterialSwitch>(R.id.includeGpsSwitch)
-    private val gpsHint = activity.findViewById<TextView>(R.id.localGpsHint)
-    private val recordButton = activity.findViewById<MaterialButton>(R.id.localRecordButton)
-    private val uploadButton = activity.findViewById<MaterialButton>(R.id.localUploadButton)
-    private val clearSentButton = activity.findViewById<MaterialButton>(R.id.localClearSentButton)
-    private val clearAllButton = activity.findViewById<MaterialButton>(R.id.localClearAllButton)
-    private val status = activity.findViewById<TextView>(R.id.localMeasurementStatus)
+    private var controls: Controls? = null
+    val summary: String get() = when {
+        storageFailed -> "本機寫入失敗"
+        !isRecording -> "本機未記錄"
+        else -> "待補傳 ${counts?.pending ?: 0} 筆"
+    }
+
+    fun attach(activity: AppCompatActivity) {
+        controls = Controls(activity)
+        refresh()
+    }
+
+    fun detach() {
+        controls = null
+    }
+
+    private inner class Controls(private val activity: AppCompatActivity) {
+        val modePicker = activity.findViewById<RadioGroup>(R.id.measurementMode)
+        private val includeGps = activity.findViewById<MaterialSwitch>(R.id.includeGpsSwitch)
+        private val gpsHint = activity.findViewById<TextView>(R.id.localGpsHint)
+        private val recordButton = activity.findViewById<MaterialButton>(R.id.localRecordButton)
+        private val uploadButton = activity.findViewById<MaterialButton>(R.id.localUploadButton)
+        private val clearSentButton = activity.findViewById<MaterialButton>(R.id.localClearSentButton)
+        private val clearAllButton = activity.findViewById<MaterialButton>(R.id.localClearAllButton)
+        private val status = activity.findViewById<TextView>(R.id.localMeasurementStatus)
+
+        init {
+            modePicker.check(mode.buttonId)
+            bindPhoneGpsSwitch()
+            modePicker.setOnCheckedChangeListener { _, checkedId ->
+                Mode.entries.firstOrNull { it.buttonId == checkedId }?.let(::setMode)
+            }
+            recordButton.setOnClickListener {
+                if (isRecording || (mode != Mode.LIVE && !isBusy)) setRecording(!isRecording)
+            }
+            uploadButton.setOnClickListener { startReplay() }
+            clearSentButton.setOnClickListener { confirmClear(MeasurementClearScope.ACKNOWLEDGED) }
+            clearAllButton.setOnClickListener { confirmClear(MeasurementClearScope.ALL) }
+        }
+
+        fun bindPhoneGpsSwitch() {
+            val key = if (usingPhoneGps) "local_include_gps" else "local_include_phone_gps_with_evk"
+            includeGps.setOnCheckedChangeListener(null)
+            includePhoneGps = preferences.getBoolean(key, usingPhoneGps)
+            includeGps.isChecked = includePhoneGps
+            includeGps.setOnCheckedChangeListener { _, enabled ->
+                includePhoneGps = enabled
+                preferences.edit().putBoolean(key, enabled).apply()
+                restartSignalSampling()
+                refresh()
+            }
+            gpsHint.text = if (usingPhoneGps) {
+                "關閉時只記錄行動訊號與量測時間。讀取行動訊號仍需精確位置權限。"
+            } else {
+                "EVK 定位會照常收錄。開啟時，同一筆資料會附上手機 GPS。"
+            }
+        }
+
+        private fun confirmClear(scope: MeasurementClearScope) {
+            if (!canClear(scope)) return
+            val clearingAll = scope == MeasurementClearScope.ALL
+            MaterialAlertDialogBuilder(activity)
+                .setTitle(if (clearingAll) "清除全部本機資料？" else "清除已補傳資料？")
+                .setMessage(
+                    if (clearingAll) {
+                        "手機上的所有本機記錄都會刪除，包含尚未補傳的資料。清除後，未補傳的記錄將無法再送出。"
+                    } else {
+                        "會刪除手機上已收到 MQTT 確認的記錄，待補傳的資料會保留。"
+                    }
+                )
+                .setNegativeButton("取消", null)
+                .setPositiveButton(if (clearingAll) "清除全部" else "清除已補傳") { _, _ ->
+                    clearLocalMeasurements(scope)
+                }
+                .show()
+        }
+
+        fun refresh() {
+            for (index in 0 until modePicker.childCount) {
+                modePicker.getChildAt(index).isEnabled = !isRecording && !isBusy
+            }
+            includeGps.isEnabled = mode != Mode.LIVE && !clearing
+            recordButton.isEnabled = mode != Mode.LIVE && !isBusy
+            recordButton.text = if (isRecording) "停止記錄" else "開始記錄"
+            uploadButton.isEnabled = canManageRecords && (counts?.pending ?: 0) > 0
+            uploadButton.text = if (uploading) "補傳中…" else "補傳 MQTT"
+            clearSentButton.isEnabled = canClear(MeasurementClearScope.ACKNOWLEDGED)
+            clearAllButton.isEnabled = canClear(MeasurementClearScope.ALL)
+            val message = when {
+                clearing -> "正在清除本機資料…"
+                storageFailed -> "本機資料庫寫入失敗，請檢查儲存空間。"
+                uploading -> "正在補傳，等待 MQTT 確認。"
+                !isRecording && awaitingLiveConfirmations.get() > 0 -> "等待最後幾筆即時傳送的 MQTT 確認。"
+                isRecording && isLiveAndLocal -> when {
+                    !mqtt.isConnected() -> "記錄中，MQTT 未連線，資料會保留待補傳。"
+                    samplesWithoutPosition -> "每 2 秒收錄一次訊號，存檔後傳送 MQTT。"
+                    else -> "記錄中，存檔後即時傳送 MQTT。"
+                }
+                samplesWithoutPosition -> "記錄中，每 2 秒收錄一次訊號。"
+                isRecording -> "記錄中，收錄所選來源的定位與訊號。"
+                operationStatus.isNotEmpty() -> operationStatus
+                mode == Mode.LIVE -> "即時回傳模式"
+                isLiveAndLocal -> "按「開始記錄」後，資料會先存手機再傳送。"
+                else -> "只存手機，等待開始記錄。"
+            }
+            val snapshot = counts
+            status.text = if (snapshot == null) message
+            else "$message\n待補傳 ${snapshot.pending} 筆｜MQTT 已確認 ${snapshot.sent} 筆"
+        }
+    }
+
+    fun refresh() { controls?.refresh() }
 
     @Volatile
     private var mode = preferences.getString("measurement_mode", null).let { savedMode ->
@@ -69,7 +173,7 @@ internal class LocalMeasurementPanel(
     private var includePhoneGps = false
 
     @Volatile
-    private var foreground = false
+    private var captureActive = false
 
     @Volatile
     private var closed = false
@@ -105,10 +209,10 @@ internal class LocalMeasurementPanel(
         get() = !closed && !isRecording && !isBusy && awaitingLiveConfirmations.get() == 0
 
     val samplesWithoutPosition: Boolean
-        get() = foreground && isRecording && usingPhoneGps && !includePhoneGps && !storageFailed
+        get() = captureActive && isRecording && usingPhoneGps && !includePhoneGps && !storageFailed
 
     val samplesSupplementalPhoneGps: Boolean
-        get() = foreground && isRecording && !usingPhoneGps && includePhoneGps && !storageFailed
+        get() = captureActive && isRecording && !usingPhoneGps && includePhoneGps && !storageFailed
 
     private val cellularTick = object : Runnable {
         override fun run() {
@@ -127,17 +231,6 @@ internal class LocalMeasurementPanel(
     }
 
     init {
-        modePicker.check(mode.buttonId)
-        bindPhoneGpsSwitch()
-        modePicker.setOnCheckedChangeListener { _, checkedId ->
-            Mode.entries.firstOrNull { it.buttonId == checkedId }?.let(::setMode)
-        }
-        recordButton.setOnClickListener {
-            if (isRecording || (mode != Mode.LIVE && !isBusy)) setRecording(!isRecording)
-        }
-        uploadButton.setOnClickListener { startReplay() }
-        clearSentButton.setOnClickListener { confirmClear(MeasurementClearScope.ACKNOWLEDGED) }
-        clearAllButton.setOnClickListener { confirmClear(MeasurementClearScope.ALL) }
         io.execute {
             try {
                 counts = store.counts()
@@ -145,35 +238,16 @@ internal class LocalMeasurementPanel(
                 reportStorageError(error)
             }
         }
-        refresh()
     }
 
     fun resumeLive() {
-        if (canResumeLive) modePicker.check(Mode.LIVE.buttonId)
-    }
-
-    private fun bindPhoneGpsSwitch() {
-        val key = if (usingPhoneGps) "local_include_gps" else "local_include_phone_gps_with_evk"
-        includeGps.setOnCheckedChangeListener(null)
-        includePhoneGps = preferences.getBoolean(key, usingPhoneGps)
-        includeGps.isChecked = includePhoneGps
-        includeGps.setOnCheckedChangeListener { _, enabled ->
-            includePhoneGps = enabled
-            preferences.edit().putBoolean(key, enabled).apply()
-            restartSignalSampling()
-            refresh()
-        }
-        gpsHint.text = if (usingPhoneGps) {
-            "關閉時只記錄行動訊號與量測時間。讀取行動訊號仍需精確位置權限。"
-        } else {
-            "EVK 定位會照常收錄。開啟時，同一筆資料會附上手機 GPS。"
-        }
+        if (canResumeLive) controls?.modePicker?.check(Mode.LIVE.buttonId)
     }
 
     @Synchronized
     fun setPositionSource(phone: Boolean) {
         usingPhoneGps = phone
-        bindPhoneGpsSwitch()
+        controls?.bindPhoneGpsSwitch()
         restartSignalSampling()
         refresh()
     }
@@ -188,7 +262,7 @@ internal class LocalMeasurementPanel(
     }
 
     @Synchronized
-    private fun setRecording(recording: Boolean) {
+    fun setRecording(recording: Boolean) {
         isRecording = recording
         if (recording) {
             storageFailed = false
@@ -199,8 +273,8 @@ internal class LocalMeasurementPanel(
     }
 
     @Synchronized
-    fun setForeground(visible: Boolean) {
-        foreground = visible
+    fun setCaptureActive(visible: Boolean) {
+        captureActive = visible
         restartSignalSampling()
     }
 
@@ -220,7 +294,7 @@ internal class LocalMeasurementPanel(
     ): Boolean {
         if (mode == Mode.LIVE) return false
         val includePhone = includePhoneGps
-        if (isRecording && foreground && (!isPhoneFix || includePhone)) {
+        if (isRecording && captureActive && (!isPhoneFix || includePhone)) {
             if (!isPhoneFix && includePhone) {
                 val phoneFields = phoneSample?.fieldsAt(sampleElapsedMs)
                 json.put("phone_gps", if (phoneFields == null) JSONObject.NULL else JSONObject(phoneFields))
@@ -319,24 +393,6 @@ internal class LocalMeasurementPanel(
         }
     }
 
-    private fun confirmClear(scope: MeasurementClearScope) {
-        if (!canClear(scope)) return
-        val clearingAll = scope == MeasurementClearScope.ALL
-        MaterialAlertDialogBuilder(activity)
-            .setTitle(if (clearingAll) "清除全部本機資料？" else "清除已補傳資料？")
-            .setMessage(
-                if (clearingAll) {
-                    "手機上的所有本機記錄都會刪除，包含尚未補傳的資料。清除後，未補傳的記錄將無法再送出。"
-                } else {
-                    "會刪除手機上已收到 MQTT 確認的記錄，待補傳的資料會保留。"
-                }
-            )
-            .setNegativeButton("取消", null)
-            .setPositiveButton(if (clearingAll) "清除全部" else "清除已補傳") { _, _ ->
-                clearLocalMeasurements(scope)
-            }
-            .show()
-    }
 
     private fun clearLocalMeasurements(scope: MeasurementClearScope) {
         if (!canClear(scope)) return
@@ -382,43 +438,10 @@ internal class LocalMeasurementPanel(
         storageFailed = true
     }
 
-    fun refresh() {
-        for (index in 0 until modePicker.childCount) {
-            modePicker.getChildAt(index).isEnabled = !isRecording && !isBusy
-        }
-        includeGps.isEnabled = mode != Mode.LIVE && !clearing
-        recordButton.isEnabled = mode != Mode.LIVE && !isBusy
-        recordButton.text = if (isRecording) "停止記錄" else "開始記錄"
-        uploadButton.isEnabled = canManageRecords && (counts?.pending ?: 0) > 0
-        uploadButton.text = if (uploading) "補傳中…" else "補傳 MQTT"
-        clearSentButton.isEnabled = canClear(MeasurementClearScope.ACKNOWLEDGED)
-        clearAllButton.isEnabled = canClear(MeasurementClearScope.ALL)
-        val message = when {
-            clearing -> "正在清除本機資料…"
-            storageFailed -> "本機資料庫寫入失敗，請檢查儲存空間。"
-            uploading -> "正在補傳，等待 MQTT 確認。"
-            !isRecording && awaitingLiveConfirmations.get() > 0 -> "等待最後幾筆即時傳送的 MQTT 確認。"
-            isRecording && isLiveAndLocal -> when {
-                !mqtt.isConnected() -> "記錄中，MQTT 未連線，資料會保留待補傳。"
-                samplesWithoutPosition -> "每 2 秒收錄一次訊號，存檔後傳送 MQTT。"
-                else -> "記錄中，存檔後即時傳送 MQTT。"
-            }
-            samplesWithoutPosition -> "記錄中，每 2 秒收錄一次訊號。"
-            isRecording -> "記錄中，收錄所選來源的定位與訊號。"
-            operationStatus.isNotEmpty() -> operationStatus
-            mode == Mode.LIVE -> "即時回傳模式"
-            isLiveAndLocal -> "按「開始記錄」後，資料會先存手機再傳送。"
-            else -> "只存手機，等待開始記錄。"
-        }
-        val snapshot = counts
-        status.text = if (snapshot == null) message
-        else "$message\n待補傳 ${snapshot.pending} 筆｜MQTT 已確認 ${snapshot.sent} 筆"
-    }
-
     @Synchronized
     fun close() {
         closed = true
-        foreground = false
+        captureActive = false
         handler.removeCallbacks(cellularTick)
         io.execute { store.close() }
         io.shutdown()

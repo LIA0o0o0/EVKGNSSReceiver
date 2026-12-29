@@ -92,6 +92,9 @@ internal class CellularSignalMonitor(private val context: Context) {
                 }
             } catch (_: SecurityException) {
                 samples = emptyList()
+            } catch (_: IllegalStateException) {
+                // Telephony may be restarting. Keep the rest of the capture alive.
+                samples = emptyList()
             } catch (_: UnsupportedOperationException) {
                 samples = emptyList()
                 return

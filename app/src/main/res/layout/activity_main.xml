@@ -33,6 +33,22 @@
             android:paddingEnd="16dp"
             android:paddingBottom="24dp">
 
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/backgroundMeasurement"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:saveEnabled="false"
+                android:text="背景持續量測"
+                android:textAppearance="?attr/textAppearanceTitleMedium" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:text="鎖屏後維持量測並啟用 MQTT 自動重連。請另行連線及開始記錄。持續量測會增加耗電並繼續使用已連線的 NTRIP 額度。"
+                android:textAppearance="?attr/textAppearanceBodySmall" />
+
             <!-- ==================== 定位狀態 ==================== -->
 
             <com.google.android.material.card.MaterialCardView

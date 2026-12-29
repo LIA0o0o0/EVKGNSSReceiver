@@ -9,6 +9,11 @@
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.location" android:required="false" />
 
@@ -24,6 +29,11 @@
         android:label="EVK GNSS Receiver"
         android:supportsRtl="true"
         android:theme="@style/Theme.EVKGNSSReceiver">
+
+        <service
+            android:name=".MeasurementService"
+            android:exported="false"
+            android:foregroundServiceType="location|connectedDevice" />
 
         <activity
             android:name=".MainActivity"
