@@ -14,8 +14,8 @@ class MeasurementReplayTest {
             PendingMeasurement(3, "third")
         )
         val attempts = mutableListOf<String>()
-        val acknowledge: (Long) -> Unit = { id ->
-            assertEquals(pending.first().id, id)
+        val acknowledge: (PendingMeasurement) -> Unit = { row ->
+            assertEquals(pending.first(), row)
             pending.removeAt(0)
         }
 

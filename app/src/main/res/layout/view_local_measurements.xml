@@ -18,12 +18,34 @@
             android:text="本機記錄與補傳"
             android:textAppearance="?attr/textAppearanceTitleMedium" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/localOnlySwitch"
+        <RadioGroup
+            android:id="@+id/measurementMode"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:saveEnabled="false"
-            android:text="只存手機" />
+            android:orientation="vertical"
+            android:saveEnabled="false">
+
+            <com.google.android.material.radiobutton.MaterialRadioButton
+                android:id="@+id/measurementLive"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:saveEnabled="false"
+                android:text="即時傳送" />
+
+            <com.google.android.material.radiobutton.MaterialRadioButton
+                android:id="@+id/measurementLocalOnly"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:saveEnabled="false"
+                android:text="只存手機" />
+
+            <com.google.android.material.radiobutton.MaterialRadioButton
+                android:id="@+id/measurementLiveAndLocal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:saveEnabled="false"
+                android:text="即時傳送＋本機記錄" />
+        </RadioGroup>
 
         <com.google.android.material.materialswitch.MaterialSwitch
             android:id="@+id/includeGpsSwitch"

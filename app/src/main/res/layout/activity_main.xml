@@ -176,6 +176,50 @@
                                 android:text="修正資料年齡"
                                 android:textAppearance="?attr/textAppearanceLabelSmall" />
                         </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/phoneAltitudeMetric"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <TextView
+                                android:id="@+id/metricPhoneAltitude"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="—"
+                                android:textAppearance="?attr/textAppearanceTitleLarge" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="橢球高度"
+                                android:textAppearance="?attr/textAppearanceLabelSmall" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/phoneVerticalAccuracyMetric"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <TextView
+                                android:id="@+id/metricPhoneVerticalAccuracy"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="—"
+                                android:textAppearance="?attr/textAppearanceTitleLarge" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="垂直精度"
+                                android:textAppearance="?attr/textAppearanceLabelSmall" />
+                        </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
@@ -363,7 +407,7 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="連接 EVK" />
+                            android:text="暫停 EVK 自動連線" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -440,6 +484,14 @@
                         android:layout_marginTop="8dp"
                         android:textAppearance="?attr/textAppearanceBodyMedium" />
 
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/mqttAutoReconnectSwitch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:saveEnabled="false"
+                        android:text="自動重連" />
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -463,6 +515,14 @@
                             android:layout_weight="1"
                             android:text="MQTT 設定" />
                     </LinearLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/mqttResumeLiveButton"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="恢復即時傳送"
+                        android:visibility="gone" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

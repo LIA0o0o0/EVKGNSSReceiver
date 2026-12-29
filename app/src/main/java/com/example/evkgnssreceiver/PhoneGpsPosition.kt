@@ -12,7 +12,9 @@ internal data class PhoneGpsSample(
         return mapOf(
             "latitude_deg" to position["latitude_deg"],
             "longitude_deg" to position["longitude_deg"],
+            "altitude_ellipsoid_m" to position["altitude_ellipsoid_m"],
             "horizontal_accuracy_m" to position["horizontal_accuracy_m"],
+            "vertical_accuracy_m" to position["vertical_accuracy_m"],
             "gnss_time_utc" to position["gnss_time_utc"],
             "age_ms" to ageMs
         )
@@ -23,7 +25,9 @@ internal fun phoneGpsPositionFields(
     latitudeDeg: Double,
     longitudeDeg: Double,
     horizontalAccuracyM: Double?,
-    fixTimeEpochMs: Long
+    fixTimeEpochMs: Long,
+    altitudeEllipsoidM: Double? = null,
+    verticalAccuracyM: Double? = null
 ): Map<String, Any?>? {
     if (latitudeDeg !in -90.0..90.0 || longitudeDeg !in -180.0..180.0) return null
 
@@ -34,7 +38,9 @@ internal fun phoneGpsPositionFields(
         "gnss_time_utc" to Instant.ofEpochMilli(fixTimeEpochMs).toString(),
         "latitude_deg" to latitudeDeg,
         "longitude_deg" to longitudeDeg,
+        "altitude_ellipsoid_m" to altitudeEllipsoidM?.takeIf { it.isFinite() },
         "horizontal_accuracy_m" to horizontalAccuracyM?.takeIf { it.isFinite() && it >= 0 },
+        "vertical_accuracy_m" to verticalAccuracyM?.takeIf { it.isFinite() && it >= 0 },
         "fix_ok" to true
     )
 }

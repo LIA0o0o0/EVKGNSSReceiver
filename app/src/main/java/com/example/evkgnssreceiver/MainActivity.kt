@@ -11,6 +11,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.location.Location
 import android.location.LocationListener
@@ -29,14 +30,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
-import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import org.json.JSONObject
@@ -66,7 +68,7 @@ class MainActivity : AppCompatActivity() {
         IDLE(R.color.status_idle)
     }
 
-    private enum class MqttUiState { IDLE, CONNECTING, CONNECTED, FAILED }
+    private enum class MqttUiState { IDLE, CONNECTING, CONNECTED, RECONNECTING, LOST, FAILED }
 
     /** 定位狀態卡片要顯示的內容。 */
     private data class RtkInfo(
@@ -75,7 +77,9 @@ class MainActivity : AppCompatActivity() {
         val hint: String,
         val satellites: String,
         val accuracy: String,
-        val correctionAge: String
+        val correctionAge: String,
+        val ellipsoidAltitude: String = "—",
+        val verticalAccuracy: String = "—"
     )
 
     // --------------------------------------------------
@@ -84,6 +88,9 @@ class MainActivity : AppCompatActivity() {
 
     private val usbPermissionAction =
         "com.example.evkgnssreceiver.USB_PERMISSION"
+    private val usbManager by lazy { getSystemService(UsbManager::class.java) }
+    private lateinit var evkAutoConnect: EvkUsbAutoConnect
+    private var activityResumed = false
 
     private val positionLock = Any()
     private var usePhoneGps = false
@@ -172,7 +179,7 @@ class MainActivity : AppCompatActivity() {
     private var usbStateLabel = "未連接"
 
     @Volatile
-    private var usbMessage = "按「連接 EVK」開始接收定位資料"
+    private var usbMessage = "插入 EVK 後自動連線，請確認 OTG 線與 EVK 電源"
 
     // --------------------------------------------------
     // 2. 畫面元件
@@ -186,6 +193,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var metricSatellites: TextView
     private lateinit var metricAccuracy: TextView
     private lateinit var metricCorrectionAge: TextView
+    private lateinit var metricPhoneAltitude: TextView
+    private lateinit var metricPhoneVerticalAccuracy: TextView
     private lateinit var phoneGpsAction: MaterialButton
 
     private lateinit var usbDot: View
@@ -199,7 +208,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mqttState: TextView
     private lateinit var mqttDetail: TextView
     private lateinit var mqttToggleButton: MaterialButton
+    private lateinit var mqttResumeLiveButton: MaterialButton
 
+    private lateinit var evkNtripCard: View
     private lateinit var ntripDot: View
     private lateinit var ntripStateText: TextView
     private lateinit var ntripDetail: TextView
@@ -235,6 +246,8 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var mqttUiState = MqttUiState.IDLE
+    private var mqttAutoReconnect = false
+    private var mqttConnectionAttempt = 0L
 
     @Volatile
     private var mqttMessage = "尚未連線"
@@ -314,10 +327,20 @@ class MainActivity : AppCompatActivity() {
 
     // 每 0.5 秒刷新畫面；每 10 秒把 NTRIP 使用時間寫入儲存
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val mqttRetry = MqttReconnectSchedule(
+        postDelayed = { task, delay -> uiHandler.postDelayed(task, delay) },
+        removeCallbacks = { task -> uiHandler.removeCallbacks(task) }
+    ) {
+        if (mqttAutoReconnect && mqttUiState == MqttUiState.RECONNECTING) {
+            connectMqtt(retrying = true)
+        }
+    }
     private var tickCount = 0
     private val uiTicker = object : Runnable {
         override fun run() {
             if (++tickCount % 20 == 0) ntripUsage.checkpoint()
+            updateEvkConnection()
+            updateMqttConnection()
             refreshUi()
             uiHandler.postDelayed(this, 500)
         }
@@ -341,18 +364,25 @@ class MainActivity : AppCompatActivity() {
             context: Context,
             intent: Intent
         ) {
-            if (intent.action != usbPermissionAction || usePhoneGps) return
-
-            val granted = intent.getBooleanExtra(
-                UsbManager.EXTRA_PERMISSION_GRANTED,
-                false
-            )
-
-            if (granted) {
-                setUsbStatus("連線中", "USB 權限已允許", Level.WARN)
-                connectToEvk()
-            } else {
-                setUsbStatus("未連接", "USB 權限遭到拒絕，請再按一次「連接 EVK」並允許", Level.BAD)
+            when (intent.action) {
+                usbPermissionAction -> {
+                    val token = intent.getLongExtra("permission_token", 0)
+                    if (!evkAutoConnect.finishPermissionRequest(token)) return
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                        updateEvkConnection()
+                    } else {
+                        showEvkPermissionHelp()
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    if (device == null || device.deviceName != evkAutoConnect.deviceName) return
+                    evkAutoConnect.observeDevice(null, SystemClock.elapsedRealtime())
+                    if (reading) stopUsbReading()
+                    if (evkAutoConnect.enabled) {
+                        setUsbStatus("等待 EVK", "EVK USB 已中斷，重新插入後會自動連線", Level.IDLE)
+                    }
+                }
             }
         }
     }
@@ -365,11 +395,20 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        usePhoneGps = getPreferences(Context.MODE_PRIVATE).getBoolean("use_phone_gps", false)
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        usePhoneGps = preferences.getBoolean("use_phone_gps", false)
         if (usePhoneGps) latestJson = "等待手機 GPS 定位…"
+        evkAutoConnect = EvkUsbAutoConnect(preferences.getBoolean("evk_usb_auto_connect", true))
+        mqttAutoReconnect = preferences.getBoolean("mqtt_auto_reconnect", false)
+        if (!evkAutoConnect.enabled) {
+            usbStateLabel = "已暫停"
+            usbMessage = "已手動中斷，按「恢復 EVK 自動連線」後重新連接"
+        }
 
         // 註冊 USB 權限回應
-        val filter = IntentFilter(usbPermissionAction)
+        val filter = IntentFilter(usbPermissionAction).apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
 
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(
@@ -403,8 +442,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        updateEvkConnection()
         // 從設定頁回來時立即反映新設定
         refreshUi()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -423,7 +469,9 @@ class MainActivity : AppCompatActivity() {
 
         uiHandler.removeCallbacks(uiTicker)
         uiHandler.removeCallbacks(motionTicker)
+        mqttRetry.reset()
 
+        mqttConnectionAttempt++
         mqttPublisher.disconnect()
 
         stopUsbReading()
@@ -453,6 +501,8 @@ class MainActivity : AppCompatActivity() {
         metricSatellites = findViewById(R.id.metricSatellites)
         metricAccuracy = findViewById(R.id.metricAccuracy)
         metricCorrectionAge = findViewById(R.id.metricCorrectionAge)
+        metricPhoneAltitude = findViewById(R.id.metricPhoneAltitude)
+        metricPhoneVerticalAccuracy = findViewById(R.id.metricPhoneVerticalAccuracy)
         phoneGpsAction = findViewById(R.id.phoneGpsAction)
         phoneGpsAction.setOnClickListener {
             if (cellularMonitor.hasPermission()) {
@@ -479,7 +529,9 @@ class MainActivity : AppCompatActivity() {
         mqttState = findViewById(R.id.mqttState)
         mqttDetail = findViewById(R.id.mqttDetail)
         mqttToggleButton = findViewById(R.id.mqttToggleButton)
+        mqttResumeLiveButton = findViewById(R.id.mqttResumeLiveButton)
 
+        evkNtripCard = findViewById(R.id.evkNtripCard)
         ntripDot = findViewById(R.id.ntripDot)
         ntripStateText = findViewById(R.id.ntripState)
         ntripDetail = findViewById(R.id.ntripDetail)
@@ -495,11 +547,15 @@ class MainActivity : AppCompatActivity() {
 
         // EVK USB
         usbToggleButton.setOnClickListener {
-            if (reading) {
-                stopUsbReading()
-                setUsbStatus("未連接", "EVK USB 已中斷", Level.IDLE)
+            val enable = !evkAutoConnect.enabled
+            evkAutoConnect.setEnabled(enable, SystemClock.elapsedRealtime())
+            getPreferences(Context.MODE_PRIVATE).edit().putBoolean("evk_usb_auto_connect", enable).apply()
+            if (enable) {
+                setUsbStatus("等待 EVK", "插入 EVK 後自動連線", Level.IDLE)
+                updateEvkConnection()
             } else {
-                connectToEvk()
+                stopUsbReading()
+                setUsbStatus("已暫停", "已手動中斷，按「恢復 EVK 自動連線」後重新連接", Level.IDLE)
             }
         }
         usbDelayButton.setOnClickListener { showDelayDialog() }
@@ -508,17 +564,41 @@ class MainActivity : AppCompatActivity() {
         // MQTT
         mqttToggleButton.setOnClickListener {
             when (mqttUiState) {
-                MqttUiState.CONNECTING, MqttUiState.CONNECTED -> {
+                MqttUiState.CONNECTING, MqttUiState.CONNECTED, MqttUiState.RECONNECTING -> {
+                    mqttConnectionAttempt++
+                    mqttRetry.reset()
                     mqttPublisher.disconnect()
                     mqttUiState = MqttUiState.IDLE
                     mqttMessage = "已中斷連線"
                     refreshUi()
                 }
-                else -> connectMqtt()
+                else -> {
+                    mqttRetry.reset()
+                    connectMqtt()
+                }
+            }
+        }
+        findViewById<MaterialSwitch>(R.id.mqttAutoReconnectSwitch).apply {
+            isChecked = mqttAutoReconnect
+            setOnCheckedChangeListener { _, enabled ->
+                mqttAutoReconnect = enabled
+                getPreferences(Context.MODE_PRIVATE).edit().putBoolean("mqtt_auto_reconnect", enabled).apply()
+                if (!enabled && mqttUiState == MqttUiState.RECONNECTING) {
+                    mqttRetry.reset()
+                    mqttUiState = MqttUiState.LOST
+                    mqttMessage = "已關閉自動重連，可手動連線"
+                } else if (enabled && mqttUiState == MqttUiState.LOST) {
+                    queueMqttReconnect("MQTT 連線中斷")
+                }
+                refreshUi()
             }
         }
         findViewById<MaterialButton>(R.id.mqttSettingsButton).setOnClickListener {
             startActivity(Intent(this, MqttSettingsActivity::class.java))
+        }
+        mqttResumeLiveButton.setOnClickListener {
+            localMeasurements.resumeLive()
+            refreshUi()
         }
 
         // NTRIP
@@ -611,6 +691,8 @@ class MainActivity : AppCompatActivity() {
         metricSatellites.text = rtk.satellites
         metricAccuracy.text = rtk.accuracy
         metricCorrectionAge.text = rtk.correctionAge
+        metricPhoneAltitude.text = rtk.ellipsoidAltitude
+        metricPhoneVerticalAccuracy.text = rtk.verticalAccuracy
         phoneGpsAction.text = phoneGpsActionText
         phoneGpsAction.visibility = if (usePhoneGps && phoneGpsActionText != null) View.VISIBLE else View.GONE
 
@@ -625,7 +707,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             usbMessage
         }
-        usbToggleButton.text = if (reading) "中斷 EVK" else "連接 EVK"
+        usbToggleButton.text = when {
+            reading -> "中斷 EVK"
+            evkAutoConnect.enabled -> "暫停 EVK 自動連線"
+            else -> "恢復 EVK 自動連線"
+        }
         usbDelayButton.text = "延遲補償 ${savedDelayMs()} ms"
         usbRateButton.text = "更新率 ${savedRateHz()} Hz"
 
@@ -639,6 +725,8 @@ class MainActivity : AppCompatActivity() {
                 mqttLevel = Level.BAD; mqttLabel = "連線中斷"
             }
             MqttUiState.CONNECTING -> { mqttLevel = Level.WARN; mqttLabel = "連線中" }
+            MqttUiState.RECONNECTING -> { mqttLevel = Level.WARN; mqttLabel = "等待重連" }
+            MqttUiState.LOST -> { mqttLevel = Level.BAD; mqttLabel = "連線中斷" }
             MqttUiState.FAILED -> { mqttLevel = Level.BAD; mqttLabel = "連線失敗" }
             MqttUiState.IDLE -> { mqttLevel = Level.IDLE; mqttLabel = "未連線" }
         }
@@ -648,6 +736,15 @@ class MainActivity : AppCompatActivity() {
         val mqttSettings = MqttSettingsStore.load(this)
         mqttDetail.text = buildString {
             append("Broker ${mqttSettings.host}:${mqttSettings.port}")
+            if (localMeasurements.isLocalOnly) {
+                append("\n只存手機｜即時傳送已暫停，可手動補傳")
+                if (localMeasurements.isRecording) append("\n停止記錄後即可恢復即時傳送")
+            } else if (localMeasurements.isLiveAndLocal) {
+                append("\n即時傳送＋本機記錄")
+                if (!localMeasurements.isRecording) append("｜請按「開始記錄」")
+            } else {
+                append("\n即時傳送模式")
+            }
             if (mqttUiState == MqttUiState.CONNECTED) {
                 append("\n已發布 ${mqttPublisher.publishedCount.get()} 筆")
                 val failures = mqttPublisher.failedCount.get()
@@ -657,9 +754,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
         mqttToggleButton.text = when (mqttUiState) {
-            MqttUiState.CONNECTING, MqttUiState.CONNECTED -> "中斷"
+            MqttUiState.CONNECTING, MqttUiState.CONNECTED, MqttUiState.RECONNECTING -> "中斷"
             else -> "連線"
         }
+        mqttResumeLiveButton.visibility = if (localMeasurements.isLocalOnly) View.VISIBLE else View.GONE
+        mqttResumeLiveButton.isEnabled = localMeasurements.canResumeLive
         localMeasurements.refresh()
 
         // ---------- NTRIP ----------
@@ -681,6 +780,7 @@ class MainActivity : AppCompatActivity() {
         ntripStateText.setTextColor(color(ntripLevel))
 
         val ntripActive = ntripClient != null
+        evkNtripCard.visibility = if (!usePhoneGps || reading || ntripActive) View.VISIBLE else View.GONE
         ntripDetail.text = buildString {
             if (ntripMessage.isNotBlank()) append(ntripMessage)
             if (ntripActive || ntripBytesReceived.get() > 0) {
@@ -776,18 +876,41 @@ class MainActivity : AppCompatActivity() {
     // 7-2. MQTT 連線
     // --------------------------------------------------
 
-    private fun connectMqtt() {
+    private fun updateMqttConnection() {
+        if (mqttUiState == MqttUiState.CONNECTED && !mqttPublisher.isConnected()) {
+            if (mqttAutoReconnect) {
+                queueMqttReconnect("MQTT 連線中斷")
+            } else {
+                mqttUiState = MqttUiState.LOST
+                mqttMessage = "可按「連線」重新連接 MQTT"
+            }
+        }
+    }
+
+    private fun queueMqttReconnect(reason: String) {
+        mqttUiState = MqttUiState.RECONNECTING
+        mqttMessage = "$reason\n${MqttReconnectSchedule.RETRY_DELAY_MS / 1_000} 秒後重試"
+        mqttRetry.schedule()
+    }
+
+    private fun connectMqtt(retrying: Boolean = false) {
 
         val settings = MqttSettingsStore.load(this)
         if (!settings.isComplete) {
-            snack("請先輸入 MQTT 設定（含密碼）", "前往設定") {
-                startActivity(Intent(this, MqttSettingsActivity::class.java))
+            mqttUiState = MqttUiState.FAILED
+            mqttMessage = "請先輸入 MQTT 設定（含密碼）"
+            if (!retrying) {
+                snack(mqttMessage, "前往設定") {
+                    startActivity(Intent(this, MqttSettingsActivity::class.java))
+                }
             }
+            refreshUi()
             return
         }
 
+        val attempt = ++mqttConnectionAttempt
         mqttUiState = MqttUiState.CONNECTING
-        mqttMessage = "正在連線…"
+        mqttMessage = if (retrying) "正在重新連線…" else "正在連線…"
         refreshUi()
 
         mqttPublisher.connect(
@@ -795,12 +918,23 @@ class MainActivity : AppCompatActivity() {
             port = settings.port,
             username = settings.username,
             password = settings.password
-        ) { success, message ->
-            // 若使用者已按中斷，忽略遲來的結果
-            if (mqttUiState != MqttUiState.CONNECTING) return@connect
-            mqttUiState = if (success) MqttUiState.CONNECTED else MqttUiState.FAILED
-            mqttMessage = message
-            runOnUiThread { refreshUi() }
+        ) { success, message, retryable ->
+            runOnUiThread {
+                if (attempt != mqttConnectionAttempt) return@runOnUiThread
+                when {
+                    success -> {
+                        mqttRetry.reset()
+                        mqttUiState = MqttUiState.CONNECTED
+                        mqttMessage = message
+                    }
+                    mqttAutoReconnect && retryable -> queueMqttReconnect(message)
+                    else -> {
+                        mqttUiState = MqttUiState.FAILED
+                        mqttMessage = message
+                    }
+                }
+                refreshUi()
+            }
         }
     }
 
@@ -815,75 +949,59 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { refreshUi() }
     }
 
-    private fun connectToEvk() {
-
-        if (usePhoneGps) return
-
-        if (reading) {
-            snack("EVK USB 已經連線")
-            return
+    private fun updateEvkConnection() {
+        if (!activityResumed || reading || !evkAutoConnect.enabled) return
+        val manager = usbManager ?: return
+        val device = manager.deviceList.values.firstOrNull {
+            it.vendorId == 0x1546 && it.productId == 0x01AB
         }
-
-        val usbManager = getSystemService(UsbManager::class.java)
-        if (usbManager == null) {
-            setUsbStatus("未連接", "這台裝置無法連接 USB EVK", Level.BAD)
-            return
-        }
-
-        val delayMs = savedDelayMs()
-
-        // 掃描 Android 支援的 USB Serial 裝置
-        val drivers = UsbSerialProber
-            .getDefaultProber()
-            .findAllDrivers(usbManager)
-
-        if (drivers.isEmpty()) {
-            setUsbStatus("未連接", "找不到 USB Serial 裝置，請確認 OTG 線與 EVK 電源", Level.BAD)
-            return
-        }
-
-        // 尋找 u-blox EVK 的 USB VID / PID
-        val driver: UsbSerialDriver =
-            drivers.firstOrNull {
-
-                it.device.vendorId == 0x1546 &&
-                        it.device.productId == 0x01AB
-
-            } ?: run {
-
-                setUsbStatus("未連接", "未找到 EVK USB 裝置，請確認 VID/PID", Level.BAD)
-
-                return
+        val now = SystemClock.elapsedRealtime()
+        if (evkAutoConnect.observeDevice(device?.deviceName, now)) {
+            if (device == null) {
+                setUsbStatus("等待 EVK", "EVK USB 已中斷，重新插入後會自動連線", Level.IDLE)
+            } else {
+                setUsbStatus("偵測到 EVK", "準備自動連線", Level.WARN)
             }
+        }
+        if (device == null) return
+        when (evkAutoConnect.nextAction(manager.hasPermission(device), now)) {
+            EvkUsbAutoConnect.Action.REQUEST_PERMISSION -> requestEvkPermission(manager, device)
+            EvkUsbAutoConnect.Action.CONNECT -> openEvk(manager, device)
+            null -> Unit
+        }
+    }
 
-        val device = driver.device
+    private fun requestEvkPermission(manager: UsbManager, device: UsbDevice) {
+        setUsbStatus("等待授權", "請在 Android 視窗允許 USB 存取", Level.WARN)
+        val token = SystemClock.elapsedRealtimeNanos()
+        val intent = Intent(usbPermissionAction).setPackage(packageName).putExtra("permission_token", token)
+        val response = PendingIntent.getBroadcast(
+            this, token.toInt(), intent, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_MUTABLE
+        )
+        evkAutoConnect.beginPermissionRequest(token)
+        try {
+            manager.requestPermission(device, response)
+        } catch (_: SecurityException) {
+            evkAutoConnect.finishPermissionRequest(token)
+            showEvkPermissionHelp()
+        }
+    }
 
-        // Android 尚未取得 USB 權限
-        if (!usbManager.hasPermission(device)) {
+    private fun showEvkPermissionHelp() {
+        setUsbStatus("尚未取得 USB 授權", "請重新插入 EVK，或暫停後恢復自動連線再授權", Level.WARN)
+    }
 
-            setUsbStatus("等待授權", "請在系統視窗允許 USB 存取", Level.WARN)
-
-            val intent = Intent(usbPermissionAction).apply {
-                setPackage(packageName)
-            }
-
-            val permissionIntent = PendingIntent.getBroadcast(
-                this,
-                0,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or
-                        PendingIntent.FLAG_MUTABLE
-            )
-
-            usbManager.requestPermission(
-                device,
-                permissionIntent
-            )
-
+    private fun openEvk(manager: UsbManager, device: UsbDevice) {
+        val port = UsbSerialProber.getDefaultProber().probeDevice(device)?.ports?.firstOrNull()
+        if (port == null) {
+            setUsbStatus("未連接", "找不到 EVK 的 USB 序列埠，將重試", Level.BAD)
             return
         }
-
-        val connection = usbManager.openDevice(device)
+        val connection = try {
+            manager.openDevice(device)
+        } catch (_: SecurityException) {
+            return
+        }
 
         if (connection == null) {
             setUsbStatus("未連接", "無法開啟 EVK USB 裝置", Level.BAD)
@@ -891,9 +1009,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-
-            val port = driver.ports.first()
-
             port.open(connection)
 
             // 原本測試成功的 Serial 參數
@@ -926,13 +1041,13 @@ class MainActivity : AppCompatActivity() {
             latestGnssVelocity = null
             latestFusionMode = ""
             spartnConfigStatus = "尚未送出"
-            latestJson = "等待 NAV-PVT JSON..."
+            if (!usePhoneGps) latestJson = "等待 NAV-PVT JSON..."
 
             reading = true
 
             setUsbStatus("已連線", "EVK USB 已連線", Level.GOOD)
 
-            val fusion = AndroidVelocityFusion(delayMs)
+            val fusion = AndroidVelocityFusion(savedDelayMs())
             velocityFusion = fusion
             startReading(port, fusion)
 
@@ -940,14 +1055,15 @@ class MainActivity : AppCompatActivity() {
             applyNavigationRate()
 
         } catch (e: Exception) {
-
-            try {
-                serialPort?.close()
-            } catch (_: Exception) {
+            if (serialPort === port) {
+                stopUsbReading()
+            } else {
+                try {
+                    port.close()
+                } catch (_: Exception) {
+                    connection.close()
+                }
             }
-
-            serialPort = null
-            connection.close()
 
             setUsbStatus("未連接", "EVK USB 連線失敗：${e.message}", Level.BAD)
             return
@@ -1006,10 +1122,6 @@ class MainActivity : AppCompatActivity() {
         getPreferences(Context.MODE_PRIVATE).edit().putBoolean("use_phone_gps", phone).apply()
         updatePositionControls()
         stopPhoneGps()
-        if (phone) {
-            stopUsbReading()
-            setUsbStatus("未連接", "按「連接 EVK」開始接收定位資料", Level.IDLE)
-        }
         localMeasurements.setPositionSource(phone)
         if (phone) startPhoneGps(askPermission = true)
         updateMotionTicker()
@@ -1019,11 +1131,13 @@ class MainActivity : AppCompatActivity() {
     private fun updatePositionControls() {
         val visibility = if (usePhoneGps) View.GONE else View.VISIBLE
         for (id in listOf(
-            R.id.evkSatellitesMetric, R.id.evkCorrectionAgeMetric,
-            R.id.evkMotionCard, R.id.evkUsbCard, R.id.evkNtripCard
+            R.id.evkSatellitesMetric, R.id.evkCorrectionAgeMetric, R.id.evkMotionCard
         )) {
             findViewById<View>(id).visibility = visibility
         }
+        val phoneMetricVisibility = if (usePhoneGps) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.phoneAltitudeMetric).visibility = phoneMetricVisibility
+        findViewById<View>(R.id.phoneVerticalAccuracyMetric).visibility = phoneMetricVisibility
     }
 
     private fun startPhoneGps(askPermission: Boolean = false) {
@@ -1053,16 +1167,25 @@ class MainActivity : AppCompatActivity() {
                     location.latitude,
                     location.longitude,
                     if (location.hasAccuracy()) location.accuracy.toDouble() else null,
-                    location.time
+                    location.time,
+                    altitudeEllipsoidM = if (location.hasAltitude()) location.altitude else null,
+                    verticalAccuracyM = if (location.hasVerticalAccuracy()) {
+                        location.verticalAccuracyMeters.toDouble()
+                    } else null
                 ) ?: return
                 lastPhoneFixElapsedMs = fixElapsedMs
                 latestPhoneGpsSample = PhoneGpsSample(fixElapsedMs, fields)
                 if (!usePhoneGps) return
 
+                val altitude = fields["altitude_ellipsoid_m"] as? Double
                 phoneGpsStatus = RtkInfo(
                     Level.GOOD, "手機 GPS 已定位",
                     String.format(Locale.US, "%.6f, %.6f", location.latitude, location.longitude),
-                    "—", formatHorizontalAccuracy(fields["horizontal_accuracy_m"] as? Double), "—"
+                    satellites = "—",
+                    accuracy = formatAccuracy(fields["horizontal_accuracy_m"] as? Double),
+                    correctionAge = "—",
+                    ellipsoidAltitude = altitude?.let { String.format(Locale.US, "%.2f m", it) } ?: "—",
+                    verticalAccuracy = formatAccuracy(fields["vertical_accuracy_m"] as? Double)
                 )
                 publishPosition(
                     JSONObject(fields).put("received_at_utc", Instant.now().toString()),
@@ -1207,7 +1330,7 @@ class MainActivity : AppCompatActivity() {
                         readThread = null
                         velocityFusion = null
                         if (usbLevel == Level.GOOD) {
-                            setUsbStatus("未連接", "EVK USB 已中斷", Level.IDLE)
+                            setUsbStatus("未連接", "EVK USB 已中斷，將自動重連", Level.IDLE)
                         }
                         disconnectNtrip("EVK USB 已中斷，NTRIP 自動停止以節省額度")
                         refreshUi()
@@ -1373,12 +1496,12 @@ class MainActivity : AppCompatActivity() {
         return RtkInfo(
             level, headline, hint,
             satellites = json.optInt("satellites_used").toString(),
-            accuracy = formatHorizontalAccuracy(json.optDouble("horizontal_accuracy_m")),
+            accuracy = formatAccuracy(json.optDouble("horizontal_accuracy_m")),
             correctionAge = correctionAge
         )
     }
 
-    private fun formatHorizontalAccuracy(meters: Double?): String = when {
+    private fun formatAccuracy(meters: Double?): String = when {
         meters == null || !meters.isFinite() -> "—"
         meters < 1.0 -> String.format(Locale.US, "%.1f cm", meters * 100)
         else -> String.format(Locale.US, "%.2f m", meters)
@@ -1614,5 +1737,6 @@ class MainActivity : AppCompatActivity() {
 
         serialPort = null
         latestRtk = null
+        latestGga = null
     }
 }

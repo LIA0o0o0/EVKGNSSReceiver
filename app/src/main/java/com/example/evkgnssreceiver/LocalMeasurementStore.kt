@@ -12,12 +12,12 @@ internal enum class MeasurementClearScope { ACKNOWLEDGED, ALL }
 internal fun replayMeasurements(
     next: () -> PendingMeasurement?,
     publish: (String) -> Boolean,
-    acknowledge: (Long) -> Unit
+    acknowledge: (PendingMeasurement) -> Unit
 ): Boolean {
     while (true) {
         val row = next() ?: return true
         if (!publish(row.payload)) return false
-        acknowledge(row.id)
+        acknowledge(row)
     }
 }
 
@@ -46,12 +46,11 @@ internal class LocalMeasurementStore(
         error("Unsupported local measurement database upgrade from $oldVersion to $newVersion")
     }
 
-    fun append(payload: String) {
-        writableDatabase.insertOrThrow(
-            "measurements",
-            null,
-            ContentValues().apply { put("payload", payload) }
+    fun append(payload: String): PendingMeasurement {
+        val id = writableDatabase.insertOrThrow(
+            "measurements", null, ContentValues().apply { put("payload", payload) }
         )
+        return PendingMeasurement(id, payload)
     }
 
     fun nextPending(): PendingMeasurement? = readableDatabase.rawQuery(
@@ -61,14 +60,12 @@ internal class LocalMeasurementStore(
         else null
     }
 
-    fun acknowledge(id: Long) {
-        writableDatabase.update(
-            "measurements",
-            ContentValues().apply { put("sent", 1) },
-            "id = ? AND sent = 0",
-            arrayOf(id.toString())
-        )
-    }
+    fun acknowledge(row: PendingMeasurement): Boolean = writableDatabase.update(
+        "measurements",
+        ContentValues().apply { put("sent", 1) },
+        "id = ? AND payload = ? AND sent = 0",
+        arrayOf(row.id.toString(), row.payload)
+    ) > 0
 
     fun clear(scope: MeasurementClearScope): Int {
         val selection = when (scope) {

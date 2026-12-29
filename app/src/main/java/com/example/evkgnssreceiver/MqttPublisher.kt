@@ -5,6 +5,8 @@ import android.util.Log
 import com.hivemq.client.mqtt.MqttClient
 import com.hivemq.client.mqtt.datatypes.MqttQos
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient
+import com.hivemq.client.mqtt.mqtt3.exceptions.Mqtt3ConnAckException
+import com.hivemq.client.mqtt.mqtt3.message.connect.connack.Mqtt3ConnAckReturnCode
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -32,13 +34,11 @@ class MqttPublisher {
     private var client: Mqtt3AsyncClient? = null
 
     // MQTT 連線狀態
-    @Volatile
-    var connected = false
-        private set
+    val connected: Boolean
+        get() = client?.state?.isConnected == true
 
     /** 目前是否真的與 Broker 保持連線（Broker 斷線後也會反映出來）。 */
-    fun isConnected(): Boolean =
-        connected && client?.state?.isConnected == true
+    fun isConnected(): Boolean = connected
 
     // MQTT 發布成功次數
     val publishedCount = AtomicLong(0)
@@ -55,7 +55,7 @@ class MqttPublisher {
         port: Int,
         username: String,
         password: String,
-        onResult: (Boolean, String) -> Unit
+        onResult: (success: Boolean, message: String, retryable: Boolean) -> Unit
     ) {
 
         // 先中斷上一個 MQTT 連線
@@ -80,8 +80,6 @@ class MqttPublisher {
 
         client = newClient
 
-        connected = false
-
         // 使用 Username / Password 進行 MQTT 驗證
         newClient.connectWith()
             .simpleAuth()
@@ -102,12 +100,11 @@ class MqttPublisher {
 
                 // 避免舊連線的回呼改變新連線狀態
                 if (client !== newClient) {
+                    if (error == null) newClient.disconnect()
                     return@whenComplete
                 }
 
                 if (error == null) {
-
-                    connected = true
 
                     Log.d(
                         "EVK_MQTT",
@@ -116,12 +113,11 @@ class MqttPublisher {
 
                     onResult(
                         true,
-                        "MQTT 已連線：$host:$port"
+                        "MQTT 已連線：$host:$port",
+                        false
                     )
 
                 } else {
-
-                    connected = false
 
                     Log.e(
                         "EVK_MQTT",
@@ -129,9 +125,11 @@ class MqttPublisher {
                         error
                     )
 
+                    val rejection = (error as? Mqtt3ConnAckException) ?: (error.cause as? Mqtt3ConnAckException)
                     onResult(
                         false,
-                        "MQTT 連線失敗：${error.message}"
+                        "MQTT 連線失敗：${error.message}",
+                        rejection == null || rejection.mqttMessage.returnCode == Mqtt3ConnAckReturnCode.SERVER_UNAVAILABLE
                     )
                 }
             }
@@ -146,7 +144,7 @@ class MqttPublisher {
         val current = client ?: return CompletableFuture.completedFuture(false)
 
         // 尚未連線就不發送
-        if (!connected || !current.state.isConnected) {
+        if (!current.state.isConnected) {
             return CompletableFuture.completedFuture(false)
         }
 
@@ -196,8 +194,6 @@ class MqttPublisher {
     // --------------------------------------------------
 
     fun disconnect() {
-
-        connected = false
 
         val oldClient = client
         client = null
